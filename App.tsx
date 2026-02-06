@@ -1,0 +1,1150 @@
+import React, { useState, useEffect } from 'react';
+import { Account, Container, ItemData, UserRole } from './types';
+import { createAccount, createCharacter, CLASS_COLORS, SERVER_NAMES } from './constants';
+import { ContainerGrid } from './components/ContainerGrid';
+import { ItemModal } from './components/ItemModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { RecipeBookModal } from './components/RecipeBookModal';
+import { LoginScreen } from './components/LoginScreen';
+import { User, Save, Plus, Trash2, ChevronDown, FileSpreadsheet, Edit3, Shield, Search, Book, LogOut, CheckCircle, XCircle, Globe, AtSign, Check, AlertTriangle } from 'lucide-react';
+
+// --- FIREBASE IMPORTLARI ---
+import { auth, db } from './firebase';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { doc, getDoc, setDoc, runTransaction } from 'firebase/firestore';
+
+// View sequence
+const VIEW_ORDER = ['bank1', 'bank2', 'bag'] as const;
+type ViewType = typeof VIEW_ORDER[number];
+
+// Migration helper for old account format (characters → servers)
+const migrateAccount = (acc: any): Account => {
+  if (acc.servers && acc.servers.length > 0) return acc as Account;
+  const oldChars = acc.characters || Array.from({ length: 4 }, (_, i) => createCharacter(i));
+  return {
+    id: acc.id,
+    name: acc.name,
+    servers: SERVER_NAMES.map((serverName, idx) => ({
+      id: `${acc.id}_server_${idx}`,
+      name: serverName,
+      characters: idx === 0 ? oldChars : Array.from({ length: 4 }, (_, i) => createCharacter(i)),
+    })),
+  };
+};
+
+export default function App() {
+  // --- Auth & Loading State ---
+  const [userRole, setUserRole] = useState<UserRole>(null);
+  const [loading, setLoading] = useState(true);
+
+  // Global State
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [selectedServerIndex, setSelectedServerIndex] = useState(0);
+
+  // Username State
+  const [username, setUsername] = useState<string | null>(null);
+  const [showUsernameModal, setShowUsernameModal] = useState(false);
+  const [usernameInput, setUsernameInput] = useState('');
+  const [usernameError, setUsernameError] = useState('');
+  const [usernameLoading, setUsernameLoading] = useState(false);
+
+  // UI State
+  const [activeCharIndex, setActiveCharIndex] = useState(0);
+  const [currentViewIndex, setCurrentViewIndex] = useState(0);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [isRecipeBookOpen, setIsRecipeBookOpen] = useState(false);
+
+  // Input State (Temporary states for name editing)
+  const [tempAccountName, setTempAccountName] = useState('');
+  const [tempCharName, setTempCharName] = useState('');
+
+  // Modal State
+  const [modalOpen, setModalOpen] = useState(false);
+  const [activeSlot, setActiveSlot] = useState<{ containerId: string; slotId: number } | null>(null);
+
+  // Tooltip State
+  const [tooltip, setTooltip] = useState<{ item: ItemData; x: number; y: number } | null>(null);
+
+  // Toast & Unsaved Changes State
+  const [toast, setToast] = useState<string | null>(null);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const toastTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = (msg: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast(msg);
+    setHasUnsavedChanges(true);
+    toastTimer.current = setTimeout(() => setToast(null), 2000);
+  };
+
+  // --- BAŞLANGIÇ: VERİLERİ BULUTTAN ÇEKME ---
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        if (!user.emailVerified) {
+            alert("Giriş yapabilmek için lütfen e-posta adresinizi doğrulayın. (Spam kutusunu kontrol etmeyi unutmayın)");
+            await signOut(auth);
+            setLoading(false);
+            return;
+        }
+
+        setLoading(true);
+        const userDocRef = doc(db, "users", user.uid);
+
+        try {
+          const docSnap = await getDoc(userDocRef);
+
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            const rawAccounts = data.accounts || [];
+            const loadedAccounts = rawAccounts.map(migrateAccount);
+
+            // Load username
+            if (data.username) {
+              setUsername(data.username);
+            } else {
+              setUsername(null);
+            }
+
+            if (loadedAccounts.length > 0) {
+              // Check if migration happened and auto-save
+              const needsMigration = rawAccounts.some((acc: any) => !acc.servers || acc.servers.length === 0);
+
+              setAccounts(loadedAccounts);
+              setSelectedAccountId(loadedAccounts[0].id);
+
+              if (needsMigration) {
+                await setDoc(userDocRef, { accounts: loadedAccounts }, { merge: true });
+              }
+            } else {
+              initializeDefault(userDocRef);
+            }
+          } else {
+            await initializeDefault(userDocRef);
+          }
+
+          const adminEmail = "yvzsltn61@gmail.com";
+          if (user.email === adminEmail) {
+             setUserRole('admin');
+          } else {
+             setUserRole('user');
+          }
+
+        } catch (error) {
+          alert("Veriler yüklenirken bir hata oluştu. İnternet bağlantınızı kontrol edin.");
+        } finally {
+          setLoading(false);
+        }
+
+      } else {
+        setUserRole(null);
+        setAccounts([]);
+        setUsername(null);
+        setLoading(false);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  const initializeDefault = async (docRef: any) => {
+    const newId = crypto.randomUUID();
+    const defaultAccount = createAccount(newId, 'Hesap 1');
+    const initialAccounts = [defaultAccount];
+
+    await setDoc(docRef, { accounts: initialAccounts });
+
+    setAccounts(initialAccounts);
+    setSelectedAccountId(newId);
+  };
+
+  // --- USERNAME SET ---
+  const handleSetUsername = async () => {
+    const user = auth.currentUser;
+    if (!user || !usernameInput.trim()) return;
+
+    const trimmed = usernameInput.trim();
+
+    if (trimmed.length < 3 || trimmed.length > 20) {
+      setUsernameError('Kullanıcı adı 3 ile 20 karakter arasında olmalıdır.');
+      return;
+    }
+
+    setUsernameLoading(true);
+    setUsernameError('');
+
+    try {
+      const usernameLower = trimmed.toLowerCase();
+
+      await runTransaction(db, async (transaction) => {
+        const usernameDocRef = doc(db, "usernames", usernameLower);
+        const usernameSnap = await transaction.get(usernameDocRef);
+
+        if (usernameSnap.exists()) {
+          throw new Error("USERNAME_TAKEN");
+        }
+
+        transaction.set(usernameDocRef, { uid: user.uid, displayName: trimmed });
+        transaction.set(doc(db, "users", user.uid), { username: trimmed }, { merge: true });
+      });
+
+      setUsername(trimmed);
+      setShowUsernameModal(false);
+      setUsernameInput('');
+    } catch (error: any) {
+      console.error("Username set error:", error);
+      if (error.message === 'USERNAME_TAKEN') {
+        setUsernameError('Bu kullanıcı adı zaten alınmış. Lütfen başka bir isim deneyin.');
+      } else {
+        setUsernameError('Bir hata oluştu. Lütfen tekrar deneyin.');
+      }
+    } finally {
+      setUsernameLoading(false);
+    }
+  };
+
+  // --- VERİLERİ BULUTA KAYDETME ---
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveNotification, setSaveNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const saveData = async () => {
+    if (isSaving) return;
+    const user = auth.currentUser;
+    if (!user) {
+        alert("Oturum süresi dolmuş, lütfen sayfayı yenileyip tekrar giriş yapın.");
+        return;
+    }
+
+    setIsSaving(true);
+    try {
+        const userDocRef = doc(db, "users", user.uid);
+        await setDoc(userDocRef, { accounts: accounts }, { merge: true });
+        setHasUnsavedChanges(false);
+        setSaveNotification({ type: 'success', message: 'Tüm veriler başarıyla buluta kaydedildi!' });
+        setTimeout(() => setSaveNotification(null), 3000);
+    } catch (error) {
+        setSaveNotification({ type: 'error', message: 'Kayıt sırasında bir hata oluştu. Lütfen tekrar deneyin.' });
+        setTimeout(() => setSaveNotification(null), 4000);
+    } finally {
+        setTimeout(() => setIsSaving(false), 2000);
+    }
+  };
+
+  const updateAccountsState = (newAccounts: Account[]) => {
+    setAccounts(newAccounts);
+  };
+
+  // --- Sync Temp States when Active Data Changes ---
+  const activeAccount = accounts.find(a => a.id === selectedAccountId);
+  const activeServer = activeAccount?.servers[selectedServerIndex];
+  const activeChar = activeServer?.characters[activeCharIndex];
+
+  useEffect(() => {
+    if (activeAccount) {
+        setTempAccountName(activeAccount.name);
+    }
+  }, [selectedAccountId, accounts]);
+
+  useEffect(() => {
+    if (activeChar) {
+        setTempCharName(activeChar.name);
+    }
+  }, [activeCharIndex, selectedServerIndex, selectedAccountId, accounts]);
+
+
+  // --- Account Management ---
+
+  const handleAddAccount = () => {
+    const newId = crypto.randomUUID();
+    const name = `Hesap ${accounts.length + 1}`;
+    const newAccount = createAccount(newId, name);
+    const newAccounts = [...accounts, newAccount];
+    setAccounts(newAccounts);
+    setSelectedAccountId(newId);
+    setSelectedServerIndex(0);
+    setActiveCharIndex(0);
+    setHasUnsavedChanges(true);
+  };
+
+  const handleDeleteAccount = () => {
+    if (accounts.length <= 1) {
+      alert("En az bir hesap kalmalıdır.");
+      return;
+    }
+    const confirmDelete = window.confirm("Bu hesabı silmek istediğinize emin misiniz?");
+    if (confirmDelete) {
+      const newAccounts = accounts.filter(a => a.id !== selectedAccountId);
+      setAccounts(newAccounts);
+      setSelectedAccountId(newAccounts[0].id);
+      setSelectedServerIndex(0);
+      setActiveCharIndex(0);
+      setHasUnsavedChanges(true);
+    }
+  };
+
+  // --- Auth Handlers ---
+  const handleLogin = (role: UserRole) => {
+    setUserRole(role);
+  };
+
+  const handleLogout = async () => {
+    try {
+        await signOut(auth);
+        setUserRole(null);
+        setTooltip(null);
+        setIsSearchOpen(false);
+        setIsRecipeBookOpen(false);
+        setModalOpen(false);
+    } catch (error) {
+        console.error("Çıkış hatası:", error);
+    }
+  };
+
+  // --- Name Update Handlers (Commit) ---
+
+  const commitAccountName = () => {
+    const newAccounts = accounts.map(acc =>
+      acc.id === selectedAccountId ? { ...acc, name: tempAccountName } : acc
+    );
+    updateAccountsState(newAccounts);
+    setHasUnsavedChanges(true);
+  };
+
+  const commitCharacterName = () => {
+    if (!activeAccount || !activeServer) return;
+    const newChars = [...activeServer.characters];
+    newChars[activeCharIndex] = { ...newChars[activeCharIndex], name: tempCharName };
+    const newAccounts = accounts.map(acc => {
+        if (acc.id !== selectedAccountId) return acc;
+        const newServers = [...acc.servers];
+        newServers[selectedServerIndex] = { ...newServers[selectedServerIndex], characters: newChars };
+        return { ...acc, servers: newServers };
+    });
+    updateAccountsState(newAccounts);
+    setHasUnsavedChanges(true);
+  };
+
+
+  // --- Export Excel (CSV) ---
+  const handleExportExcel = () => {
+    if (!activeAccount) return;
+
+    const rows = [
+      ["Hesap", "Sunucu", "Karakter", "Kasa/Çanta", "Satır", "Sütun", "Efsun 1", "Efsun 2", "Kategori", "Silah Cinsi", "Seviye", "Cinsiyet", "Sınıf", "Okunmuş", "Adet"]
+    ];
+
+    activeAccount.servers.forEach(server => {
+      server.characters.forEach(char => {
+        [char.bank1, char.bank2, char.bag].forEach(container => {
+          container.slots.forEach(slot => {
+            if (slot.item) {
+              const row = Math.floor(slot.id / container.cols) + 1;
+              const col = (slot.id % container.cols) + 1;
+              rows.push([
+                activeAccount.name, server.name, char.name, container.name, row.toString(), col.toString(),
+                slot.item.enchantment1 || "-", slot.item.enchantment2 || "-",
+                slot.item.category,
+                slot.item.weaponType || "-",
+                slot.item.level.toString(), slot.item.gender || "-", slot.item.heroClass, "Hayır",
+                slot.item.count ? slot.item.count.toString() : "1"
+              ]);
+            }
+          });
+        });
+
+        char.learnedRecipes.forEach(item => {
+          rows.push([
+              activeAccount.name, server.name, char.name, "Reçete Kitabı", "-", "-",
+              item.enchantment1 || "-", item.enchantment2 || "-",
+              item.category,
+              item.weaponType || "-",
+              item.level.toString(), item.gender || "-", item.heroClass, "Evet",
+              item.count ? item.count.toString() : "1"
+          ]);
+        });
+      });
+    });
+
+    const sanitizeCell = (val: string) => {
+      let s = val.replace(/"/g, '""');
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return `"${s}"`;
+    };
+    const csvContent = "data:text/csv;charset=utf-8,\uFEFF"
+      + rows.map(e => e.map(c => sanitizeCell(c)).join(",")).join("\n");
+
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `${activeAccount.name}_rpg_export.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // --- Search Navigation ---
+  const handleSearchResultNavigate = (accountId: string, serverIndex: number, charIndex: number, viewIndex: number, openBook?: boolean) => {
+    setSelectedAccountId(accountId);
+    setSelectedServerIndex(serverIndex);
+    setActiveCharIndex(charIndex);
+    setCurrentViewIndex(viewIndex);
+    if (openBook) {
+        setIsRecipeBookOpen(true);
+    } else {
+        setIsRecipeBookOpen(false);
+    }
+  };
+
+  // --- Item Management ---
+
+  const handleMoveItem = (containerId: string, fromSlotId: number, toSlotId: number) => {
+    if (fromSlotId === toSlotId) return;
+    if (!activeAccount) return;
+
+    setAccounts(prevAccounts => prevAccounts.map(acc => {
+      if (acc.id !== selectedAccountId) return acc;
+
+      const newServers = [...acc.servers];
+      const newServer = { ...newServers[selectedServerIndex] };
+      const newChars = [...newServer.characters];
+      const targetChar = { ...newChars[activeCharIndex] };
+
+      let targetContainer: Container | null = null;
+      let containerKey: 'bank1' | 'bank2' | 'bag' | null = null;
+
+      if (targetChar.bank1.id === containerId) { targetContainer = targetChar.bank1; containerKey = 'bank1'; }
+      else if (targetChar.bank2.id === containerId) { targetContainer = targetChar.bank2; containerKey = 'bank2'; }
+      else if (targetChar.bag.id === containerId) { targetContainer = targetChar.bag; containerKey = 'bag'; }
+
+      if (targetContainer && containerKey) {
+        const newSlots = [...targetContainer.slots];
+        const itemFrom = newSlots[fromSlotId].item;
+        const itemTo = newSlots[toSlotId].item;
+
+        newSlots[toSlotId] = { ...newSlots[toSlotId], item: itemFrom };
+        newSlots[fromSlotId] = { ...newSlots[fromSlotId], item: itemTo };
+
+        targetChar[containerKey] = { ...targetContainer, slots: newSlots };
+        newChars[activeCharIndex] = targetChar;
+      }
+
+      newServer.characters = newChars;
+      newServers[selectedServerIndex] = newServer;
+      return { ...acc, servers: newServers };
+    }));
+    setHasUnsavedChanges(true);
+  };
+
+  const updateSlot = (containerId: string, slotId: number, item: ItemData | null) => {
+    if (!activeAccount) return;
+
+    setAccounts(prevAccounts => prevAccounts.map(acc => {
+      if (acc.id !== selectedAccountId) return acc;
+
+      const newServers = [...acc.servers];
+      const newServer = { ...newServers[selectedServerIndex] };
+      const newChars = [...newServer.characters];
+      const targetChar = { ...newChars[activeCharIndex] };
+
+      let targetContainer: Container | null = null;
+      let containerKey: 'bank1' | 'bank2' | 'bag' | null = null;
+
+      if (targetChar.bank1.id === containerId) { targetContainer = targetChar.bank1; containerKey = 'bank1'; }
+      else if (targetChar.bank2.id === containerId) { targetContainer = targetChar.bank2; containerKey = 'bank2'; }
+      else if (targetChar.bag.id === containerId) { targetContainer = targetChar.bag; containerKey = 'bag'; }
+
+      if (targetContainer && containerKey) {
+        const newSlots = [...targetContainer.slots];
+        newSlots[slotId] = { ...newSlots[slotId], item };
+        targetChar[containerKey] = { ...targetContainer, slots: newSlots };
+        newChars[activeCharIndex] = targetChar;
+      }
+
+      newServer.characters = newChars;
+      newServers[selectedServerIndex] = newServer;
+      return { ...acc, servers: newServers };
+    }));
+  };
+
+  const handleReadRecipe = (item: ItemData) => {
+      if (!activeAccount || !activeSlot) return;
+
+      setAccounts(prevAccounts => prevAccounts.map(acc => {
+        if (acc.id !== selectedAccountId) return acc;
+
+        const newServers = [...acc.servers];
+        const newServer = { ...newServers[selectedServerIndex] };
+        const newChars = [...newServer.characters];
+        const targetChar = { ...newChars[activeCharIndex] };
+
+        targetChar.learnedRecipes = [...targetChar.learnedRecipes, item];
+
+        let targetContainer: Container | null = null;
+        let containerKey: 'bank1' | 'bank2' | 'bag' | null = null;
+
+        if (targetChar.bank1.id === activeSlot.containerId) { targetContainer = targetChar.bank1; containerKey = 'bank1'; }
+        else if (targetChar.bank2.id === activeSlot.containerId) { targetContainer = targetChar.bank2; containerKey = 'bank2'; }
+        else if (targetChar.bag.id === activeSlot.containerId) { targetContainer = targetChar.bag; containerKey = 'bag'; }
+
+        if (targetContainer && containerKey) {
+            const newSlots = [...targetContainer.slots];
+            newSlots[activeSlot.slotId] = { ...newSlots[activeSlot.slotId], item: null };
+            targetChar[containerKey] = { ...targetContainer, slots: newSlots };
+        }
+
+        newChars[activeCharIndex] = targetChar;
+        newServer.characters = newChars;
+        newServers[selectedServerIndex] = newServer;
+        return { ...acc, servers: newServers };
+      }));
+      setHasUnsavedChanges(true);
+  };
+
+  const handleUnlearnRecipe = (recipeId: string) => {
+    setAccounts(prevAccounts => prevAccounts.map(acc => {
+        if (acc.id !== selectedAccountId) return acc;
+        const newServers = [...acc.servers];
+        const newServer = { ...newServers[selectedServerIndex] };
+        const newChars = [...newServer.characters];
+        const targetChar = { ...newChars[activeCharIndex] };
+        targetChar.learnedRecipes = targetChar.learnedRecipes.filter(r => r.id !== recipeId);
+        newChars[activeCharIndex] = targetChar;
+        newServer.characters = newChars;
+        newServers[selectedServerIndex] = newServer;
+        return { ...acc, servers: newServers };
+    }));
+    setHasUnsavedChanges(true);
+  };
+
+  const handleSlotClick = (containerId: string, slotId: number) => {
+    setActiveSlot({ containerId, slotId });
+    setModalOpen(true);
+    setTooltip(null);
+  };
+
+  const handleSlotHover = (item: ItemData | null, e: React.MouseEvent) => {
+    if (item) {
+      setTooltip({ item, x: e.clientX, y: e.clientY });
+    } else {
+      setTooltip(null);
+    }
+  };
+
+  const handleSlotLongPress = (item: ItemData | null, x: number, y: number) => {
+    if (item) {
+      setTooltip({ item, x, y });
+    }
+  };
+
+  const handleSaveItem = (item: ItemData) => {
+    if (!activeAccount || !activeSlot) return;
+
+    if (item.type === 'Recipe' && item.isRead) {
+        setAccounts(prevAccounts => prevAccounts.map(acc => {
+            if (acc.id !== selectedAccountId) return acc;
+
+            const newServers = [...acc.servers];
+            const newServer = { ...newServers[selectedServerIndex] };
+            const newChars = [...newServer.characters];
+            const targetChar = { ...newChars[activeCharIndex] };
+
+            const existingIdx = targetChar.learnedRecipes.findIndex(r => r.id === item.id);
+            if (existingIdx !== -1) {
+                targetChar.learnedRecipes[existingIdx] = item;
+            } else {
+                targetChar.learnedRecipes = [...targetChar.learnedRecipes, item];
+            }
+
+            let targetContainer: Container | null = null;
+            let containerKey: 'bank1' | 'bank2' | 'bag' | null = null;
+
+            if (targetChar.bank1.id === activeSlot.containerId) { targetContainer = targetChar.bank1; containerKey = 'bank1'; }
+            else if (targetChar.bank2.id === activeSlot.containerId) { targetContainer = targetChar.bank2; containerKey = 'bank2'; }
+            else if (targetChar.bag.id === activeSlot.containerId) { targetContainer = targetChar.bag; containerKey = 'bag'; }
+
+            if (targetContainer && containerKey) {
+                const newSlots = [...targetContainer.slots];
+                newSlots[activeSlot.slotId] = { ...newSlots[activeSlot.slotId], item: null };
+                targetChar[containerKey] = { ...targetContainer, slots: newSlots };
+            }
+
+            newChars[activeCharIndex] = targetChar;
+            newServer.characters = newChars;
+            newServers[selectedServerIndex] = newServer;
+            return { ...acc, servers: newServers };
+        }));
+    } else {
+        updateSlot(activeSlot.containerId, activeSlot.slotId, item);
+    }
+    showToast('Kaydetmek için disket butonuna basmayı unutmayın!');
+  };
+
+  const handleDeleteItem = () => {
+    if (activeSlot) {
+      updateSlot(activeSlot.containerId, activeSlot.slotId, null);
+      setModalOpen(false);
+      setHasUnsavedChanges(true);
+    }
+  };
+
+  const getCurrentItem = (): ItemData | null => {
+    if (!activeSlot || !activeChar) return null;
+
+    let container: Container | undefined;
+    if (activeChar.bank1.id === activeSlot.containerId) container = activeChar.bank1;
+    else if (activeChar.bank2.id === activeSlot.containerId) container = activeChar.bank2;
+    else if (activeChar.bag.id === activeSlot.containerId) container = activeChar.bag;
+
+    return container?.slots[activeSlot.slotId].item || null;
+  };
+
+  const handleNextView = () => {
+    setCurrentViewIndex((prev) => (prev + 1) % VIEW_ORDER.length);
+  };
+
+  // --- RENDER MANTIĞI ---
+
+  if (loading) {
+    return (
+      <div className="h-screen w-screen bg-slate-950 flex flex-col items-center justify-center text-yellow-500 font-bold gap-4">
+        <Shield size={64} className="animate-bounce" />
+        <div className="text-2xl animate-pulse">SUNUCUYA BAĞLANILIYOR...</div>
+        <div className="text-xs text-slate-500 mt-2">Bulut Veritabanı Senkronizasyonu</div>
+      </div>
+    );
+  }
+
+  if (!userRole) {
+    return <LoginScreen onLogin={handleLogin} />;
+  }
+
+  if (!activeAccount || !activeServer || !activeChar) return <div className="text-white p-10">Hesap verisi yüklenemedi. Lütfen sayfayı yenileyin.</div>;
+
+  const currentView = VIEW_ORDER[currentViewIndex];
+  const activeContainer = activeChar[currentView];
+
+  return (
+    <div className="min-h-screen w-screen bg-slate-950 md:bg-gradient-to-br md:from-slate-950 md:via-slate-900 md:to-slate-950 flex md:items-center md:justify-center md:h-screen md:overflow-hidden">
+
+<div className="w-full md:w-[98vw] min-h-screen md:min-h-0 md:h-[98vh] bg-slate-900/95 border-0 md:border-2 md:border-slate-700 rounded-none md:rounded-lg shadow-none md:shadow-[0_0_50px_rgba(0,0,0,0.9)] md:overflow-hidden flex flex-col relative">
+
+        {/* === HEADER === */}
+        <div className="flex flex-col border-b-2 border-slate-700 shrink-0">
+
+          {/* MOBILE TOP BAR */}
+          <div className="md:hidden bg-gradient-to-b from-slate-800 to-slate-800/95">
+            <div className="px-2 pt-2 pb-1 flex items-center gap-2">
+              <div className="bg-gradient-to-br from-yellow-500/15 to-yellow-700/10 p-1.5 rounded-lg border border-yellow-500/20 shadow-lg shadow-yellow-900/10 shrink-0">
+                <Shield size={14} className="text-yellow-500" />
+              </div>
+              <div className="flex-1 min-w-0 flex items-center gap-1 group/acc">
+                <input
+                  value={tempAccountName}
+                  onChange={(e) => setTempAccountName(e.target.value)}
+                  onBlur={commitAccountName}
+                  className="bg-transparent text-yellow-500 font-bold text-[14px] outline-none flex-1 min-w-0 placeholder-slate-600"
+                  placeholder="Hesap İsmi"
+                  maxLength={30}
+                />
+                <Edit3 size={10} className="text-yellow-400 shrink-0" />
+              </div>
+              {username ? (
+                <span className="text-[9px] text-cyan-400 bg-cyan-900/30 border border-cyan-700/40 rounded-full px-2 py-0.5 shrink-0 truncate max-w-[80px]">@{username}</span>
+              ) : (
+                <button onClick={() => setShowUsernameModal(true)} className="text-[9px] text-amber-400 bg-amber-900/30 border border-amber-700/40 rounded-full px-2 py-0.5 shrink-0 animate-pulse">Ad Belirle</button>
+              )}
+            </div>
+
+            <div className="px-2 pb-1.5 flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1 min-w-0 flex-shrink">
+                <div className="relative">
+                  <select
+                    value={selectedAccountId}
+                    onChange={(e) => {
+                      setSelectedAccountId(e.target.value);
+                      setSelectedServerIndex(0);
+                      setActiveCharIndex(0);
+                      setCurrentViewIndex(0);
+                    }}
+                    className="appearance-none bg-slate-900/50 text-slate-300 text-[11px] py-1.5 pl-2 pr-5 rounded-lg border border-slate-600/40 focus:outline-none cursor-pointer"
+                  >
+                    {accounts.map(acc => (
+                      <option key={acc.id} value={acc.id}>{acc.name}</option>
+                    ))}
+                  </select>
+                  <ChevronDown size={10} className="absolute right-1.5 top-1/2 -translate-y-1/2 pointer-events-none text-slate-500"/>
+                </div>
+                <button onClick={handleAddAccount} className="p-1 text-green-500 active:text-green-400 rounded-lg active:bg-green-900/30 shrink-0" title="Hesap Ekle"><Plus size={15} /></button>
+                {accounts.length > 1 && (
+                  <button onClick={handleDeleteAccount} className="p-1 text-red-800 active:text-red-500 rounded-lg active:bg-red-900/30 shrink-0" title="Hesap Sil"><Trash2 size={15} /></button>
+                )}
+              </div>
+
+              <div className="flex items-center bg-slate-900/40 rounded-xl p-0.5 border border-slate-700/30 gap-0.5 shrink-0">
+                <button onClick={() => setIsSearchOpen(true)} className="p-1.5 text-yellow-500 active:bg-yellow-600/20 rounded-lg transition-colors"><Search size={15} /></button>
+                <button onClick={handleExportExcel} className="p-1.5 text-emerald-400 active:bg-emerald-600/20 rounded-lg transition-colors"><FileSpreadsheet size={15} /></button>
+                <div className="relative">
+                  <button onClick={saveData} className={`p-1.5 rounded-lg transition-colors ${hasUnsavedChanges ? 'text-yellow-400 bg-yellow-500/20 animate-pulse ring-2 ring-yellow-400' : 'text-blue-400 active:bg-blue-600/20'}`}><Save size={15} /></button>
+                  {hasUnsavedChanges && (
+                    <div className="absolute -bottom-7 left-1/2 -translate-x-1/2 bg-yellow-500 text-black text-[8px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap shadow-lg animate-bounce">
+                      Kaydet!
+                    </div>
+                  )}
+                </div>
+                <div className="w-px h-4 bg-slate-600/40 mx-0.5"></div>
+                <button onClick={handleLogout} className="p-1.5 text-red-400 active:bg-red-600/20 rounded-lg transition-colors"><LogOut size={15} /></button>
+              </div>
+            </div>
+
+            {/* Mobile Server Selector */}
+            <div className="px-2 pb-1.5 flex items-center gap-1 overflow-x-auto no-scrollbar">
+              {activeAccount.servers.map((server, idx) => (
+                <button
+                  key={server.id}
+                  onClick={() => { setSelectedServerIndex(idx); setActiveCharIndex(0); setCurrentViewIndex(0); }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold whitespace-nowrap transition-all flex items-center gap-1 ${
+                    selectedServerIndex === idx
+                      ? 'bg-emerald-800/60 text-emerald-300 border border-emerald-500/40 shadow-sm'
+                      : 'bg-slate-900/40 text-slate-500 border border-slate-700/30 active:bg-slate-800'
+                  }`}
+                >
+                  <Globe size={10} />
+                  {server.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* DESKTOP TOP BAR */}
+          <div className="hidden md:flex bg-gradient-to-r from-slate-800 via-slate-800/95 to-slate-800 px-4 py-2 justify-between items-center gap-4 border-b border-slate-700/50">
+            {/* Left: Logo + Account */}
+            <div className="flex items-center gap-3">
+               <div className="bg-gradient-to-br from-yellow-500/20 to-yellow-700/10 p-2 rounded-lg border border-yellow-500/30 shadow-lg shadow-yellow-900/20">
+                 <Shield size={20} className="text-yellow-500" />
+               </div>
+
+               <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center gap-2 group/acc">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        value={tempAccountName}
+                        onChange={(e) => setTempAccountName(e.target.value)}
+                        onBlur={commitAccountName}
+                        className="bg-transparent text-yellow-400 font-bold text-base outline-none w-36 placeholder-slate-600 border-b border-dashed border-yellow-700/30 focus:border-yellow-600/50 focus:border-solid transition-all"
+                        placeholder="Hesap Adı"
+                        maxLength={30}
+                      />
+                      <Edit3 size={11} className="text-yellow-400 shrink-0" />
+                    </div>
+                    {username ? (
+                      <span className="text-[9px] text-cyan-400 bg-cyan-900/25 border border-cyan-700/30 rounded-full px-2 py-0.5 tracking-wider">@{username}</span>
+                    ) : (
+                      <button onClick={() => setShowUsernameModal(true)} className="text-[9px] text-amber-400 bg-amber-900/20 border border-amber-700/30 rounded-full px-2 py-0.5 tracking-wider hover:bg-amber-900/40 transition-colors animate-pulse">Kullanıcı Adı Belirle</button>
+                    )}
+                    {userRole === 'user' && <span className="text-[9px] text-amber-400/70 bg-amber-900/20 border border-amber-700/30 rounded-full px-2 py-0.5 tracking-wider uppercase">Kullanıcı</span>}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                     <div className="relative">
+                        <select
+                          value={selectedAccountId}
+                          onChange={(e) => {
+                            setSelectedAccountId(e.target.value);
+                            setSelectedServerIndex(0);
+                            setActiveCharIndex(0);
+                            setCurrentViewIndex(0);
+                          }}
+                          className="appearance-none bg-slate-900/60 hover:bg-slate-700 text-slate-300 text-[11px] py-1 pl-2.5 pr-6 rounded-md border border-slate-600/50 focus:outline-none focus:border-yellow-600/50 cursor-pointer transition-colors"
+                        >
+                          {accounts.map(acc => (
+                            <option key={acc.id} value={acc.id}>{acc.name}</option>
+                          ))}
+                        </select>
+                        <ChevronDown size={10} className="absolute right-1.5 top-1/2 -translate-y-1/2 pointer-events-none text-slate-500"/>
+                     </div>
+                     <button onClick={handleAddAccount} className="p-1 text-green-500/70 hover:text-green-400 hover:bg-green-900/20 rounded transition-colors" title="Hesap Ekle"><Plus size={14} /></button>
+                     {accounts.length > 1 && (
+                       <button onClick={handleDeleteAccount} className="p-1 text-red-800/70 hover:text-red-400 hover:bg-red-900/20 rounded transition-colors" title="Hesap Sil"><Trash2 size={14} /></button>
+                     )}
+                  </div>
+               </div>
+            </div>
+
+            {/* Right: Action Buttons */}
+            <div className="flex items-center gap-1.5">
+              <button onClick={() => setIsSearchOpen(true)} className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-700/50 hover:bg-yellow-600 hover:text-black text-yellow-500 text-[11px] font-bold rounded-md border border-slate-600/40 hover:border-yellow-500 transition-all"><Search size={13} /><span>Ara</span></button>
+              <button onClick={handleExportExcel} className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-700/50 hover:bg-emerald-700 text-emerald-300 hover:text-white text-[11px] font-bold rounded-md border border-slate-600/40 hover:border-emerald-500 transition-all"><FileSpreadsheet size={13} /><span>Excel</span></button>
+              <button onClick={saveData} className={`flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold rounded-md border transition-all ${hasUnsavedChanges ? 'bg-yellow-500/20 text-yellow-300 border-yellow-400/60 animate-pulse ring-2 ring-yellow-400/50 shadow-lg shadow-yellow-500/20' : 'bg-slate-700/50 hover:bg-blue-700 text-blue-300 hover:text-white border-slate-600/40 hover:border-blue-500'}`}><Save size={13} /><span>Kaydet</span></button>
+              <div className="w-px h-6 bg-slate-600/30 mx-1"></div>
+              <button onClick={handleLogout} className="p-1.5 text-slate-500 hover:text-red-400 hover:bg-red-900/20 rounded-md border border-transparent hover:border-red-800/30 transition-all" title="Çıkış"><LogOut size={14} /></button>
+            </div>
+          </div>
+
+          {/* Desktop Server Selector */}
+          <div className="hidden md:flex bg-gradient-to-r from-slate-800/60 to-slate-800/40 px-4 py-1 items-center gap-1.5 border-b border-slate-700/30">
+            <Globe size={13} className="text-emerald-500 shrink-0" />
+            <span className="text-[10px] text-slate-500 font-bold mr-1">SUNUCU:</span>
+            {activeAccount.servers.map((server, idx) => (
+              <button
+                key={server.id}
+                onClick={() => { setSelectedServerIndex(idx); setActiveCharIndex(0); setCurrentViewIndex(0); }}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold whitespace-nowrap transition-all ${
+                  selectedServerIndex === idx
+                    ? 'bg-emerald-800/50 text-emerald-300 border border-emerald-500/40 shadow-sm'
+                    : 'bg-slate-900/30 text-slate-500 border border-transparent hover:bg-slate-800 hover:text-slate-300'
+                }`}
+              >
+                {server.name}
+              </button>
+            ))}
+          </div>
+
+          {/* Bottom Bar: Characters */}
+          <div className="bg-gradient-to-b from-slate-800/80 to-slate-800/40 px-2 flex justify-between items-end gap-2">
+             <div className="flex gap-1 overflow-x-auto w-full no-scrollbar py-0.5">
+                {activeServer.characters.map((char, idx) => (
+                  <button
+                    key={char.id}
+                    onClick={() => { setActiveCharIndex(idx); setCurrentViewIndex(0); }}
+                    className={`
+                      px-3 md:px-4 py-2 md:py-1.5 rounded-t-lg font-bold text-[11px] md:text-xs tracking-wide transition-all whitespace-nowrap flex items-center gap-1.5 flex-1 justify-center
+                      ${activeCharIndex === idx
+                        ? 'bg-slate-900/80 text-white shadow-inner border-t-2 border-x border-yellow-500/40 border-x-slate-600/50'
+                        : 'bg-slate-900/20 text-slate-500 hover:bg-slate-800/60 hover:text-slate-300 border-t-2 border-x border-transparent'
+                      }
+                    `}
+                  >
+                    <User size={11} className={activeCharIndex === idx ? 'text-yellow-500' : 'opacity-40'} />
+                    {char.name}
+                  </button>
+                ))}
+             </div>
+
+             <div className="hidden md:flex items-center gap-2 bg-slate-900/40 px-3 py-1.5 rounded-t-lg border-t border-x border-slate-700/30 shrink-0">
+                <button
+                  onClick={() => setIsRecipeBookOpen(true)}
+                  className="p-1 text-purple-400 hover:text-purple-300 hover:bg-purple-900/30 rounded-md transition-colors relative"
+                  title="Reçete Kitabı"
+                >
+                    <Book size={14} />
+                    {activeChar.learnedRecipes?.length > 0 && (
+                        <span className="absolute -top-1.5 -right-1.5 bg-purple-500 text-white text-[7px] rounded-full w-3.5 h-3.5 flex items-center justify-center font-bold shadow-sm">
+                            {activeChar.learnedRecipes.length}
+                        </span>
+                    )}
+                </button>
+
+                <div className="w-px h-4 bg-slate-700/50"></div>
+
+                <div className="flex items-center gap-1 group/char">
+                  <input
+                     value={tempCharName}
+                     onChange={(e) => setTempCharName(e.target.value)}
+                     onBlur={commitCharacterName}
+                     className="bg-transparent text-blue-300 font-bold text-xs outline-none w-24 border-b border-dashed border-blue-500/25 focus:border-blue-500/50 focus:border-solid placeholder-slate-600 transition-colors"
+                     placeholder="Karakter Adı"
+                     maxLength={20}
+                  />
+                  <Edit3 size={10} className="text-blue-400 shrink-0" />
+                </div>
+             </div>
+          </div>
+
+          <div className="md:hidden bg-gradient-to-r from-slate-800/80 via-slate-800/90 to-slate-900/80 px-3 py-2 border-t border-slate-700/20">
+            <div className="flex items-center gap-2.5">
+              <button
+                onClick={() => setIsRecipeBookOpen(true)}
+                className="bg-purple-900/25 p-2 rounded-xl border border-purple-500/20 text-purple-400 active:text-purple-200 active:bg-purple-900/40 transition-colors relative shadow-sm"
+              >
+                <Book size={16} />
+                {activeChar.learnedRecipes?.length > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 bg-purple-500 text-white text-[8px] rounded-full w-4 h-4 flex items-center justify-center font-bold shadow-md">
+                    {activeChar.learnedRecipes.length}
+                  </span>
+                )}
+              </button>
+              <div className="h-6 w-px bg-gradient-to-b from-transparent via-slate-600/60 to-transparent"></div>
+              <div className="flex items-center gap-1.5 flex-1 min-w-0 bg-slate-900/30 rounded-xl px-3 py-1.5 border border-slate-700/25">
+                <Edit3 size={12} className="text-slate-500 shrink-0" />
+                <input
+                  value={tempCharName}
+                  onChange={(e) => setTempCharName(e.target.value)}
+                  onBlur={commitCharacterName}
+                  className="bg-transparent text-blue-300 font-bold text-[13px] outline-none flex-1 min-w-0 placeholder-slate-600"
+                  placeholder="Karakter İsmi"
+                  maxLength={20}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Content Area */}
+        <div className="p-1 bg-slate-800/50 md:flex-1 flex flex-col md:min-h-0">
+           <div className="md:flex-1 w-full md:h-full">
+              {currentView === 'bag' ? (
+                 <div className="w-full md:h-full flex items-center justify-center animate-in fade-in zoom-in duration-300">
+                    <div className="w-full md:h-full max-w-[90%] md:max-h-[80%] bg-[#1a1510] p-1 rounded-xl border-4 border-[#3e3428] shadow-2xl relative flex flex-col">
+                        <ContainerGrid
+                            container={activeContainer}
+                            onSlotClick={handleSlotClick}
+                            onSlotHover={handleSlotHover}
+                            onSlotLongPress={handleSlotLongPress}
+                            onMoveItem={handleMoveItem}
+                            searchQuery={""}
+                            onNext={handleNextView}
+                        />
+                    </div>
+                 </div>
+              ) : (
+                  <div className="w-full md:h-full animate-in fade-in slide-in-from-bottom-4 duration-300">
+                     <ContainerGrid
+                        container={activeContainer}
+                        onSlotClick={handleSlotClick}
+                        onSlotHover={handleSlotHover}
+                        onSlotLongPress={handleSlotLongPress}
+                        onMoveItem={handleMoveItem}
+                        searchQuery={""}
+                        onNext={handleNextView}
+                    />
+                  </div>
+              )}
+           </div>
+        </div>
+
+        {/* Save Reminder Toast */}
+        {toast && (
+          <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[60] animate-in fade-in slide-in-from-top-2 duration-300">
+            <div className="bg-yellow-600 text-black text-xs md:text-sm font-bold px-4 py-2 rounded-lg shadow-lg flex items-center gap-2 whitespace-nowrap">
+              <Save size={14} />
+              {toast}
+            </div>
+          </div>
+        )}
+
+        {/* Save Notification */}
+        {saveNotification && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 backdrop-blur-sm" onClick={() => setSaveNotification(null)}>
+            <div
+              className="relative mx-4 px-8 py-6 rounded-2xl shadow-2xl flex flex-col items-center gap-3 animate-in zoom-in-95 fade-in duration-300"
+              style={{
+                background: saveNotification.type === 'success'
+                  ? 'linear-gradient(135deg, #064e3b 0%, #065f46 50%, #047857 100%)'
+                  : 'linear-gradient(135deg, #7f1d1d 0%, #991b1b 50%, #b91c1c 100%)',
+                border: `1px solid ${saveNotification.type === 'success' ? 'rgba(52,211,153,0.3)' : 'rgba(252,165,165,0.3)'}`,
+                boxShadow: saveNotification.type === 'success'
+                  ? '0 0 40px rgba(16,185,129,0.3), 0 20px 60px rgba(0,0,0,0.4)'
+                  : '0 0 40px rgba(239,68,68,0.3), 0 20px 60px rgba(0,0,0,0.4)',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className={`p-3 rounded-full ${saveNotification.type === 'success' ? 'bg-emerald-500/20 ring-2 ring-emerald-400/40' : 'bg-red-500/20 ring-2 ring-red-400/40'}`}>
+                {saveNotification.type === 'success'
+                  ? <CheckCircle size={36} className="text-emerald-400 drop-shadow-lg" />
+                  : <XCircle size={36} className="text-red-400 drop-shadow-lg" />
+                }
+              </div>
+              <p className="text-white font-bold text-sm md:text-base text-center leading-relaxed">{saveNotification.message}</p>
+              <button
+                onClick={() => setSaveNotification(null)}
+                className={`mt-1 px-5 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  saveNotification.type === 'success'
+                    ? 'bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 border border-emerald-400/30'
+                    : 'bg-red-500/25 hover:bg-red-500/40 text-red-200 border border-red-400/30'
+                }`}
+              >
+                Tamam
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Footer */}
+        <div className="bg-slate-900 p-0.5 flex justify-between items-center text-[8px] md:text-[9px] text-slate-600 border-t border-slate-700 shrink-0">
+           <span className="w-full text-center">IKV KASA YÖNETİM SİSTEMİ v4.0 • {activeServer.name} • {activeChar.name} • {username ? `@${username}` : auth.currentUser?.email} • {userRole === 'admin' ? 'Yönetici' : 'Kullanıcı'}</span>
+        </div>
+      </div>
+
+      {/* Username Modal */}
+      {showUsernameModal && (
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => setShowUsernameModal(false)}>
+          <div
+            className="relative mx-4 w-full max-w-sm bg-gradient-to-b from-slate-800 to-slate-900 border border-slate-600/50 rounded-2xl shadow-2xl overflow-hidden animate-in zoom-in-95 fade-in duration-300"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-gradient-to-r from-cyan-900/40 to-blue-900/40 px-6 py-4 border-b border-slate-700/50">
+              <div className="flex items-center gap-3">
+                <div className="bg-cyan-500/15 p-2 rounded-xl border border-cyan-500/25">
+                  <AtSign size={20} className="text-cyan-400" />
+                </div>
+                <div>
+                  <h3 className="text-white font-bold text-sm">Kullanıcı Adı Belirle</h3>
+                  <p className="text-slate-400 text-[10px] mt-0.5">Bu işlem sadece 1 kez yapılabilir</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-6 py-5 space-y-4">
+              <div>
+                <label className="text-[10px] font-semibold text-slate-400 mb-1.5 block tracking-wider">KULLANICI ADI</label>
+                <input
+                  type="text"
+                  value={usernameInput}
+                  onChange={(e) => { setUsernameInput(e.target.value); setUsernameError(''); }}
+                  className="w-full bg-slate-950/80 border border-slate-700 rounded-lg p-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/20 transition-all placeholder-slate-600"
+                  placeholder="kullanici_adi"
+                  maxLength={20}
+                  minLength={3}
+                />
+                <p className="text-[10px] text-slate-500 mt-1">En az 3, en çok 20 karakter.</p>
+              </div>
+
+              {usernameError && (
+                <div className="bg-red-950/40 border border-red-900/50 rounded-lg p-2 flex items-start gap-2 text-red-300/90 text-xs">
+                  <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                  <span>{usernameError}</span>
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <button
+                  onClick={() => setShowUsernameModal(false)}
+                  className="flex-1 py-2 px-4 bg-slate-800 text-slate-400 text-xs font-bold rounded-lg border border-slate-700 hover:bg-slate-700 transition-colors"
+                >
+                  Daha Sonra
+                </button>
+                <button
+                  onClick={handleSetUsername}
+                  disabled={usernameLoading || usernameInput.trim().length < 3}
+                  className="flex-1 py-2 px-4 bg-gradient-to-r from-cyan-700 to-blue-600 text-white text-xs font-bold rounded-lg hover:from-cyan-600 hover:to-blue-500 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                >
+                  {usernameLoading ? (
+                    <span className="animate-pulse">Kontrol ediliyor...</span>
+                  ) : (
+                    <>
+                      <Check size={14} />
+                      Kaydet
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ItemModal
+        isOpen={modalOpen}
+        onClose={() => setModalOpen(false)}
+        onSave={handleSaveItem}
+        onDelete={handleDeleteItem}
+        onRead={handleReadRecipe}
+        existingItem={getCurrentItem()}
+      />
+
+      <GlobalSearchModal
+        isOpen={isSearchOpen}
+        onClose={() => setIsSearchOpen(false)}
+        accounts={accounts}
+        onNavigate={handleSearchResultNavigate}
+      />
+
+      <RecipeBookModal
+        isOpen={isRecipeBookOpen}
+        onClose={() => setIsRecipeBookOpen(false)}
+        characterName={activeChar.name}
+        recipes={activeChar.learnedRecipes || []}
+        onUnlearn={handleUnlearnRecipe}
+      />
+
+      {/* Desktop Tooltip (mouse hover) */}
+      {tooltip && (
+        <div
+          className="fixed z-50 pointer-events-none hidden md:block"
+          style={{
+            top: tooltip.y + 15,
+            left: Math.min(tooltip.x + 15, window.innerWidth - 220)
+          }}
+        >
+          <div className="bg-slate-900 border-2 border-slate-500 rounded p-2 text-xs shadow-[0_0_15px_rgba(0,0,0,0.8)] text-left w-52">
+            <div className={`font-bold border-b border-slate-700 pb-1 mb-1 ${tooltip.item.type === 'Recipe' ? 'text-yellow-300' : 'text-white'}`}>
+              {tooltip.item.category} {tooltip.item.type === 'Recipe' ? '(Reçete)' : ''}
+              {tooltip.item.count && tooltip.item.count > 1 && (
+                  <span className="float-right text-emerald-400">x{tooltip.item.count}</span>
+              )}
+            </div>
+
+            <div className={`${CLASS_COLORS[tooltip.item.heroClass]} font-bold mb-1`}>
+              Sınıf: {tooltip.item.heroClass}
+            </div>
+
+            {tooltip.item.weaponType && (
+               <div className="text-red-400 font-bold mb-1 border-b border-slate-700/50 pb-0.5">
+                  {tooltip.item.weaponType}
+               </div>
+            )}
+
+            <div className="text-gray-300 mb-1">
+              Cinsiyet: <span className="text-white font-bold">{tooltip.item.gender || 'Belirtilmedi'}</span>
+            </div>
+
+            <div className="text-green-400 mb-1">Seviye: {tooltip.item.level}</div>
+
+            {(tooltip.item.enchantment1 || tooltip.item.enchantment2) && (
+              <div className="bg-slate-800 p-1.5 rounded mt-1 border border-slate-700 space-y-1">
+                  {tooltip.item.enchantment1 && <div className="text-yellow-200 break-words">• {tooltip.item.enchantment1}</div>}
+                  {tooltip.item.enchantment2 && <div className="text-yellow-200 break-words">• {tooltip.item.enchantment2}</div>}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Tooltip (long press) - centered overlay */}
+      {tooltip && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center md:hidden"
+          onClick={() => setTooltip(null)}
+          onTouchEnd={() => setTooltip(null)}
+        >
+          <div className="absolute inset-0 bg-black/60" />
+          <div className="relative bg-slate-900 border-2 border-yellow-500/50 rounded-xl p-4 text-sm shadow-[0_0_30px_rgba(0,0,0,0.9)] text-left w-72 mx-4 animate-in fade-in zoom-in duration-200">
+            <div className={`font-bold border-b border-slate-700 pb-2 mb-2 text-base ${tooltip.item.type === 'Recipe' ? 'text-yellow-300' : 'text-white'}`}>
+              {tooltip.item.category} {tooltip.item.type === 'Recipe' ? '(Reçete)' : ''}
+              {tooltip.item.count && tooltip.item.count > 1 && (
+                  <span className="float-right text-emerald-400">x{tooltip.item.count}</span>
+              )}
+            </div>
+
+            <div className={`${CLASS_COLORS[tooltip.item.heroClass]} font-bold mb-2 text-base`}>
+              Sınıf: {tooltip.item.heroClass}
+            </div>
+
+            {tooltip.item.weaponType && (
+               <div className="text-red-400 font-bold mb-2 border-b border-slate-700/50 pb-1">
+                  {tooltip.item.weaponType}
+               </div>
+            )}
+
+            <div className="text-gray-300 mb-2">
+              Cinsiyet: <span className="text-white font-bold">{tooltip.item.gender || 'Belirtilmedi'}</span>
+            </div>
+
+            <div className="text-green-400 mb-2">Seviye: {tooltip.item.level}</div>
+
+            {(tooltip.item.enchantment1 || tooltip.item.enchantment2) && (
+              <div className="bg-slate-800 p-2 rounded mt-2 border border-slate-700 space-y-1.5">
+                  {tooltip.item.enchantment1 && <div className="text-yellow-200 break-words">• {tooltip.item.enchantment1}</div>}
+                  {tooltip.item.enchantment2 && <div className="text-yellow-200 break-words">• {tooltip.item.enchantment2}</div>}
+              </div>
+            )}
+
+            <div className="text-center text-slate-500 text-xs mt-3">Kapatmak için dokun</div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
